@@ -10,10 +10,11 @@ This module does no extraction and no AI calls of its own — by the
 time match_skills() runs, parsed_resume and parsed_job are assumed to
 already be populated by earlier nodes (the Gemini-backed resume and
 job parsers). This node is pure comparison logic, which is exactly why
-it needs nothing beyond the Python standard library.
+it needs nothing beyond the shared matching rules in utils/skill_matching.py.
 """
 
 from state.resume_state import ResumeState
+from utils.skill_matching import split_by_match
 
 
 def match_skills(state: ResumeState) -> ResumeState:
@@ -39,30 +40,9 @@ def match_skills(state: ResumeState) -> ResumeState:
     required_skills = state.get("parsed_job", {}).get("required_skills", []) or []
 
 
-    resume_skills_lookup = {
-        skill.strip().lower() for skill in resume_skills if isinstance(skill, str)
-    }
-
-   
-    matched_skills: list[str] = []
-    missing_skills: list[str] = []
-
-    for required_skill in required_skills:
-        if not isinstance(required_skill, str):
-          
-            continue
-
-        if required_skill.strip().lower() in resume_skills_lookup:
-            matched_skills.append(required_skill)
-        else:
-            missing_skills.append(required_skill)
-
-
-    if len(required_skills) == 0:
-        match_score = 0.0
-    else:
-        match_score = round((len(matched_skills) / len(required_skills)) * 100, 2)
-
+    matched_skills, missing_skills = split_by_match(resume_skills, required_skills)
+    total = len(matched_skills) + len(missing_skills)
+    match_score = round(len(matched_skills) / total * 100, 2) if total else 0.0
 
     state["matched_skills"] = matched_skills
     state["missing_skills"] = missing_skills

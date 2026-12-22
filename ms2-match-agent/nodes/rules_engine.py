@@ -38,6 +38,8 @@ import re
 from datetime import datetime
 from typing import Any
 
+from utils.skill_matching import split_by_match
+
 logger = logging.getLogger(__name__)
 
 # Thresholds — easy to tune without touching logic
@@ -50,73 +52,77 @@ EXPERIENCE_TOLERANCE_YEARS = 1    # within 1 yr under min → maybe, not skip
 # Helpers
 # ---------------------------------------------------------------------------
 
-def _normalise(skill: str) -> str:
-    """Lower-case, strip punctuation, collapse whitespace."""
-    return re.sub(r"[^\w\s]", "", skill.lower()).strip()
+_MONTHS = {
+    name: number
+    for number, name in enumerate(
+        "jan feb mar apr may jun jul aug sep oct nov dec".split(), start=1
+    )
+}
+
+_ONGOING = {"present", "current", "currently", "now", "ongoing", "today", "till date", "to date"}
 
 
-def _skill_matched(required_norm: str, resume_norm_set: set[str]) -> bool:
+def _experience_months(
+    experience: list[dict], now: datetime | None = None
+) -> tuple[int, bool]:
     """
-    Return True if *any* resume skill token satisfies the required skill phrase.
+    Return (months worked, whether every entry's dates were readable).
 
-    Matching is bidirectional and case-insensitive (both sides have already
-    been lower-cased by _normalise):
-      - Forward  : resume token is a substring of the required phrase
-                   e.g. "python" in "backend programming java kotlin scala or python"
-      - Backward : required phrase is a substring of a resume token
-                   e.g. "sql" in "postgresql sql"
-
-    This handles LLM-extracted descriptive phrases (which bundle multiple
-    technologies) vs. short atomic resume skill tags.
+    Overlapping jobs are merged so the same month is never counted twice.
+    Entries with an unreadable or missing date are left out of the total,
+    which makes it a lower bound; the caller must not reject on it alone.
     """
-    for resume_skill in resume_norm_set:
-        if resume_skill in required_norm or required_norm in resume_skill:
-            return True
-    return False
-
-
-def _compute_total_years_experience(experience: list[dict]) -> float:
-    """
-    Sum months across all experience entries, return decimal years.
-    Handles 'present' / 'current' end dates. Returns 0.0 on parse failure.
-    """
-    total_months: float = 0.0
-    now = datetime.now()
+    now = now or datetime.now()
+    today = now.year * 12 + now.month
+    periods: list[tuple[int, int]] = []
+    all_readable = True
 
     for entry in experience:
-        start_raw = str(entry.get("start_date", "") or "").strip()
-        end_raw_orig = str(entry.get("end_date", "") or "").strip()
-        end_raw_lower = end_raw_orig.lower()
-
-        start_dt = _parse_date(start_raw, default=None)
-        if start_dt is None:
+        start = _parse_month(entry.get("start_date"))
+        end_raw = str(entry.get("end_date") or "").strip().lower()
+        end = today if end_raw in _ONGOING else _parse_month(end_raw)
+        if start is None or end is None:
+            all_readable = False
             continue
+        periods.append((start, min(end, today)))
 
-        if end_raw_lower in ("present", "current", "now", ""):
-            end_dt = now
-        else:
-            end_dt = _parse_date(end_raw_orig, default=now)
-
-        delta_months = (
-            (end_dt.year - start_dt.year) * 12 + (end_dt.month - start_dt.month)
-        )
-        total_months += max(0, delta_months)
-
-    return round(total_months / 12, 1)
+    total = 0
+    covered_until = 0
+    for start, end in sorted(periods):
+        total += max(0, end - max(start, covered_until))
+        covered_until = max(covered_until, end)
+    return total, all_readable
 
 
-def _parse_date(raw: str, default: datetime | None) -> datetime | None:
-    """Try several common date formats; return `default` on failure."""
-    formats = [
-        "%Y-%m-%d", "%m/%Y", "%Y", "%B %Y", "%b %Y",
-        "%m-%Y", "%Y/%m", "%Y/%m/%d",
-    ]
-    for fmt in formats:
-        try:
-            return datetime.strptime(raw, fmt)
-        except ValueError:
-            continue
-    return default
+def _compute_total_years_experience(
+    experience: list[dict], now: datetime | None = None
+) -> float:
+    """Decimal years covered by the readable experience entries."""
+    return round(_experience_months(experience, now)[0] / 12, 1)
+
+
+def _parse_month(raw: Any) -> int | None:
+    """
+    Convert a resume date to a month count (year * 12 + month).
+
+    The resume parser keeps dates exactly as written, so this accepts
+    numeric dates (2024-01, 01/2024, 2024-01-15), month names (Jan 2024,
+    Sept. 2024, January, 2024, Jan '24) and a bare year, which is read as
+    January. Returns None if the text is anything else.
+    """
+    text = str(raw or "").strip().lower()
+
+    if match := re.fullmatch(r"(\d{4})(?:[-/.](\d{1,2})(?:[-/.]\d{1,2})?)?", text):
+        year, month = int(match[1]), int(match[2] or 1)
+    elif match := re.fullmatch(r"(\d{1,2})[-/.](\d{4})", text):
+        year, month = int(match[2]), int(match[1])
+    elif match := re.fullmatch(r"([a-z]{3,9})[.,]*\s*(?:(\d{4})|['\u2019](\d{2}))", text):
+        year = int(match[2] or f"20{match[3]}")
+        month = _MONTHS.get(match[1][:3], 0)
+    else:
+        return None
+
+    return year * 12 + month if 1 <= month <= 12 else None
 
 
 def _parse_salary_floor_from_range(salary_range: str) -> float | None:
@@ -162,28 +168,23 @@ def evaluate(
 
     # ---- 1. Skills coverage --------------------------------------------
     required_skills: list[str] = structured_requirements.get("required_skills") or []
-    logger.warning("DEBUG required_skills type=%s value=%r", type(required_skills), required_skills)
     resume_skills: list[str] = parsed_resume.get("skills") or []
+    matched, missing = split_by_match(resume_skills, required_skills)
 
-    norm_resume = {_normalise(s) for s in resume_skills if isinstance(s, str)}
-    norm_required = [_normalise(s) for s in required_skills if isinstance(s, str)]
-
-    if norm_required:
-        matched = [s for s in norm_required if _skill_matched(s, norm_resume)]
-        skill_coverage = len(matched) / len(norm_required)
-        signals["skills"] = {
-            "coverage": round(skill_coverage, 3),
-            "matched": matched,
-            "missing": [s for s in norm_required if not _skill_matched(s, norm_resume)],
-        }
-    else:
-        skill_coverage = 1.0
-        signals["skills"] = {"coverage": 1.0, "matched": [], "missing": []}
+    # A posting whose requirements could not be extracted tells us nothing
+    # about fit, so it goes to the user for review rather than to 'apply'.
+    has_requirements = bool(matched or missing)
+    skill_coverage = len(matched) / (len(matched) + len(missing)) if has_requirements else 0.0
+    signals["skills"] = {
+        "coverage": round(skill_coverage, 3),
+        "matched": matched,
+        "missing": missing,
+    }
 
     score = round(skill_coverage * 100, 1)
 
     # Hard fail on skills
-    if skill_coverage < SKILLS_MAYBE_THRESHOLD:
+    if has_requirements and skill_coverage < SKILLS_MAYBE_THRESHOLD:
         return {
             "verdict": "skip",
             "score": score,
@@ -194,7 +195,8 @@ def evaluate(
     # ---- 2. Years of experience ----------------------------------------
     min_years = structured_requirements.get("min_years_experience")
     experience: list[dict] = parsed_resume.get("experience") or []
-    actual_years = _compute_total_years_experience(experience)
+    months, dates_readable = _experience_months(experience)
+    actual_years = round(months / 12, 1)
     signals["experience"] = {"actual_years": actual_years, "required": min_years}
 
     experience_verdict = "ok"
@@ -202,8 +204,10 @@ def evaluate(
         try:
             min_years_f = float(min_years)
             gap = min_years_f - actual_years
-            if gap > EXPERIENCE_TOLERANCE_YEARS:
-                # Hard fail — too far under the minimum
+            if gap > EXPERIENCE_TOLERANCE_YEARS and dates_readable:
+                # Hard fail — too far under the minimum. Unreadable dates
+                # mean actual_years is only a lower bound, so those fall
+                # through to 'marginal' and the user decides.
                 return {
                     "verdict": "skip",
                     "score": score,
